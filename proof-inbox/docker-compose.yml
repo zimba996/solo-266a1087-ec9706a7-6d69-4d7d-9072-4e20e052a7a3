@@ -1,0 +1,18 @@
+services:
+  proof-inbox:
+    build: .
+    image: proof-inbox:latest
+    container_name: proof-inbox
+    environment:
+      INBOX_DIR: /data/inbox
+      DB_PATH: /data/registry.db
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8000/health')"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
