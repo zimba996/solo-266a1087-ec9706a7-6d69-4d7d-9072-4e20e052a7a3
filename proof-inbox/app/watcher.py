@@ -22,6 +22,10 @@ import time
 from dataclasses import dataclass
 from typing import Callable, Optional
 
+from .logutil import get_logger
+
+logger = get_logger("watcher")
+
 # ---- inotify 常量（来自 sys/inotify.h）----
 IN_NONBLOCK = 0o4000
 IN_CLOSE_WRITE = 0x00000008
@@ -50,11 +54,32 @@ class WatchStatus:
     dir_inode: Optional[int]
     detached: bool
     reason: str
+    thread_alive: bool = False
 
 
-# 回调返回 True 表示该稿首次登记，False 表示重复跳过
+# 回调返回值：
+# - 实时事件/周期扫描路径：main._on_file 投递异步写任务并返回 Ticket（不等锁）；
+# - 恢复补收路径：reattach 会等待 Ticket 得到“是否首次登记”的 bool 用于计数；
+# 也兼容直接返回 bool 的旧回调。回调内部必须自行吞掉登记异常，
+# 任何单个文件的处理失败都不允许杀死 inotify 线程。
 # source: inotify（实时事件）| scan（周期兜底扫描）| recovery_scan（恢复补收）
-FileCallback = Callable[[str, str, Optional[int], str], bool]
+FileCallback = Callable[[str, str, Optional[int], str], object]
+
+
+def _callback_is_first(ret: object, wait_timeout: float = 30.0) -> bool:
+    """把回调返回值归一成“是否首次登记”。
+
+    新回调返回 Registry.Ticket（写线程异步执行）：恢复补收需要当场计数，
+    这里等其结果；普通 bool 返回值直接采用。等待超时按未确认处理，
+    持久层唯一约束 + 周期对账会保证最终不重不漏。
+    """
+    if hasattr(ret, "wait"):
+        try:
+            return bool(ret.wait(wait_timeout))  # type: ignore[attr-defined]
+        except Exception:
+            logger.exception("CALLBACK_TICKET_WAIT_ERROR")
+            return False
+    return ret is True
 
 
 class InotifyWatcher:
@@ -111,6 +136,7 @@ class InotifyWatcher:
                 dir_inode=self._inode,
                 detached=self._detached,
                 reason=self._detach_reason,
+                thread_alive=bool(self._thread is not None and self._thread.is_alive()),
             )
 
     # ---------- 全量枚举 ----------
@@ -133,7 +159,11 @@ class InotifyWatcher:
                 ino = os.stat(full).st_ino
             except OSError:
                 ino = None
-            self._on_file(full, name, ino, "scan")
+            try:
+                self._on_file(full, name, ino, "scan")
+            except Exception:
+                # 登记层已异步化/内部重试；这里再兜底，保证扫描循环不中断
+                logger.exception("WATCHER_RESCAN_CALLBACK_ERROR name=%s", name)
             triggered += 1
         return triggered
 
@@ -168,7 +198,12 @@ class InotifyWatcher:
                     ino = os.stat(full).st_ino
                 except OSError:
                     ino = None
-                if self._on_file(full, name, ino, "recovery_scan") is True:
+                try:
+                    ret = self._on_file(full, name, ino, "recovery_scan")
+                except Exception:
+                    logger.exception("REATTACH_CALLBACK_ERROR name=%s", name)
+                    continue
+                if _callback_is_first(ret):
                     first_seen += 1
 
             # 补收完成后再挂新 watch；补收期间到达的事件由注册去重兜底
@@ -212,13 +247,20 @@ class InotifyWatcher:
                 except OSError:
                     break
                 if buf:
-                    self._handle_buffer(buf)
+                    try:
+                        self._handle_buffer(buf)
+                    except Exception:
+                        # 关键修复：登记写被锁阻塞等任何异常都不得杀死
+                        # inotify 线程，否则解锁后再也收不到新稿。
+                        logger.exception("WATCHER_HANDLE_BUFFER_ERROR")
             # 周期兜底 rescan；detached 后不自动恢复、不扫新路径
             if not self._detached and now - last_rescan >= self._rescan_interval:
                 try:
                     self.rescan()
                 except FileNotFoundError:
                     self._mark_detached("inbox path disappeared during rescan")
+                except Exception:
+                    logger.exception("WATCHER_PERIODIC_RESCAN_ERROR")
                 last_rescan = now
         sel.close()
 
@@ -270,4 +312,7 @@ class InotifyWatcher:
                     ino = os.stat(full).st_ino
                 except OSError:
                     ino = None
-                self._on_file(full, name, ino, "inotify")
+                try:
+                    self._on_file(full, name, ino, "inotify")
+                except Exception:
+                    logger.exception("WATCHER_EVENT_CALLBACK_ERROR name=%s", name)

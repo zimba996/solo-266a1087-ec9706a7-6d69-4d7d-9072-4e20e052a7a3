@@ -10,30 +10,25 @@
 from __future__ import annotations
 
 import os
-import re
 import threading
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
+from .backfill import BackfillManager
+from .logutil import get_logger
+from .naming import MANUSCRIPT_RE, manuscript_from_filename
 from .pdfkit_lite import build_pdf
 from .registry import Registry
 from .watcher import InotifyWatcher
 
+logger = get_logger("main")
+
 INBOX_DIR = os.path.abspath(os.environ.get("INBOX_DIR", "/data/inbox"))
 DB_PATH = os.path.abspath(os.environ.get("DB_PATH", "/data/registry.db"))
-# 稿号规则：字母/数字/下划线/中划线，1-64 位；文件名固定为 <稿号>.pdf
-MANUSCRIPT_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 _recovery_lock = threading.Lock()
-
-
-def manuscript_from_filename(name: str) -> str | None:
-    if not name.lower().endswith(".pdf"):
-        return None
-    stem = name[:-4]
-    return stem if MANUSCRIPT_RE.match(stem) else None
 
 
 class PublishRequest(BaseModel):
@@ -55,29 +50,46 @@ class RecoveryResponse(BaseModel):
 
 registry: Registry | None = None
 watcher: InotifyWatcher | None = None
+backfill: BackfillManager | None = None
 
 
-def _on_file(full_path: str, name: str, inode: int | None, source: str) -> bool:
-    """watcher 回调：落盘 PDF -> 按稿号登记，返回是否首次登记。"""
+def _on_file(full_path: str, name: str, inode: int | None, source: str):
+    """watcher 回调：落盘 PDF -> 异步投递登记，立即返回 Ticket。
+
+    登记写在独立写线程按队列执行并在锁冲突时重试；本回调（运行在
+    inotify 线程）绝不等待 SQLite 写锁，因此外部长期持锁既不会卡住
+    事件循环，也不会再因异常杀死监听线程。
+    """
     manuscript = manuscript_from_filename(name)
-    if manuscript is None:
-        return False
-    return registry.register(
-        manuscript=manuscript,
-        source=source,
-        file_path=full_path,
-        inode=inode,
-    )
+    if manuscript is None or registry is None:
+        return None
+    try:
+        return registry.submit_register(
+            manuscript=manuscript,
+            source=source,
+            file_path=full_path,
+            inode=inode,
+        )
+    except Exception:
+        logger.exception("ON_FILE_SUBMIT_ERROR name=%s", name)
+        return None
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global registry, watcher
+    global registry, watcher, backfill
     os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
     os.makedirs(INBOX_DIR, exist_ok=True)
     registry = Registry(DB_PATH)
     watcher = InotifyWatcher(INBOX_DIR, _on_file)
-    # 启动先全量扫描，把目录里已有的 PDF 补登记（重启场景：原有登记去重）
+    # 换目录 detached 期间对账暂停，把补收报告口径留给显式 POST /recover；
+    # 锁竞争场景目录不变，detached 恒为 False，自动补齐正常工作。
+    backfill = BackfillManager(
+        INBOX_DIR, registry,
+        detached_provider=lambda: watcher.status().detached,
+    )
+    # 启动先全量扫描，把目录里已有的 PDF 补登记（重启场景：原有登记去重）。
+    # register() 同步等待写线程结果；启动时无外部锁，毫秒级完成。
     names, _ = watcher.enumerate_dir()
     for idx, name in enumerate(names):
         manuscript = manuscript_from_filename(name)
@@ -88,16 +100,19 @@ async def lifespan(app: FastAPI):
             ino = os.stat(full).st_ino
         except OSError:
             ino = None
-        if registry.register(
+        registry.register(
             manuscript=manuscript,
             source="startup_scan",
             reg_index=idx,
             file_path=full,
             inode=ino,
-        ):
-            pass
+        )
     watcher.start()
+    backfill.start()
+    logger.info("SERVICE_READY inbox=%s db=%s", INBOX_DIR, DB_PATH)
     yield
+    if backfill is not None:
+        backfill.stop()
     watcher.stop()
     registry.close()
 
@@ -201,31 +216,60 @@ def list_recoveries():
     return {"count": len(registry.list_recoveries()), "runs": registry.list_recoveries()}
 
 
+# ---------------- 锁阻塞后的自动补齐 ----------------
+@app.get("/backfills")
+def list_backfills():
+    """历次“目录对账补齐”运行报告（含锁竞争 episode 的解锁->补齐耗时与枚举项数）。"""
+    runs = registry.list_backfills()
+    return {"count": len(runs), "runs": runs}
+
+
+@app.post("/backfill")
+def trigger_backfill():
+    """手动触发一次目录对账补齐（自动循环与锁解除回调也会触发；通常无需调用）。"""
+    if backfill is None:
+        raise HTTPException(503, "backfill manager not ready")
+    snap = backfill.reconcile(trigger="api")
+    return {"ok": True, "backfill": snap}
+
+
 # ---------------- 诊断 ----------------
 @app.get("/health")
 def health():
     st = watcher.status()
     path_exists = os.path.exists(INBOX_DIR)
     path_inode = os.stat(INBOX_DIR).st_ino if path_exists else None
+    registered = len(registry.list_pending())
+    bf = backfill.status() if backfill is not None else {}
+    lock_stats = registry.lock_stats()
+    pending_count = int(bf.get("pending_count", 0))
+    # 有 PDF 已在目录但尚未入库 = 有待补稿件（无论当前是写阻塞还是正在排空）
+    backfill_pending = pending_count > 0
     return {
         "ok": True,
         "inbox_path": INBOX_DIR,
         "path_exists": path_exists,
         "path_inode_now": path_inode,
+        "inbox_dir_unchanged": True,
         "watch": {
             "watch_fd": st.watch_fd,
             "bound_dir_inode": st.dir_inode,
             "detached": st.detached,
             "reason": st.reason,
+            "thread_alive": st.thread_alive,
         },
         "inode_mismatch": (
             path_inode is not None
             and st.dir_inode is not None
             and path_inode != st.dir_inode
         ),
-        "registered": len(registry.list_pending()),
+        "registered": registered,
+        "backfill_pending": backfill_pending,
+        "pending_backfill": pending_count,
+        "backfill": bf,
+        "registration": lock_stats,
         "strace_hint": (
-            "strace -f -e trace=inotify_add_watch,inotify_rm_watch,fstatat,newfstatat "
-            "-p <pid>   # 观察 watch 绑定的目录 inode"
+            "strace -f -e trace=fcntl,fcntl64,flock,clock_nanosleep -p <pid>   "
+            "# 核对 SQLite 写锁等待；或看 proofinbox.* 线程日志 REG_WRITE_BLOCKED"
         ),
     }
